@@ -1,0 +1,390 @@
+---
+title: "¿Volar es un lujo? Heterocedasticidad, cambio estructural y Logit"
+subtitle: "Proyecto Econometría – Parcial 3 (continuación del Parcial 2)"
+author: "Jesús Leonardo Villanueva Barrón"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+Este documento continúa `aviacion_elasticidad.qmd` (Parcial 2). Usa los mismos datos
+(`datos_wdi_2019.csv`, 134 países, 2019) y el mismo modelo log-log múltiple, y le aplica
+los temas del tercer parcial:
+
+1. Homocedasticidad vs. heterocedasticidad: pruebas de Breusch-Pagan y White.
+2. Corrección: errores robustos (HC1) y Mínimos Cuadrados Generalizados Factibles (MCGF).
+3. Variables dummy: país de ingreso alto.
+4. Prueba de Chow: ¿la ecuación cambia entre países ricos y no ricos?
+5. Modelo Logit: probabilidad de que un país tenga alta conectividad aérea.
+
+## 0. Paquetes
+
+```{r}
+paquetes <- c("lmtest", "sandwich", "car")
+for (p in paquetes) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+}
+library(lmtest)
+library(sandwich)
+library(car)
+dir.create("resultados", showWarnings = FALSE)
+```
+
+## 1. Lectura y limpieza de datos (igual que en el Parcial 2)
+
+```{r}
+crudo <- read.csv("datos_wdi_2019.csv", check.names = FALSE,
+                  na.strings = c("..", ""), stringsAsFactors = FALSE)
+crudo <- subset(crudo, !is.na(`Series Code`) & `Series Code` != "")
+col_anio <- grep("2019", names(crudo), value = TRUE)[1]
+crudo$valor <- as.numeric(crudo[[col_anio]])
+
+largo <- crudo[, c("Country Name", "Country Code", "Series Code", "valor")]
+names(largo) <- c("pais", "iso3c", "serie", "valor")
+datos <- reshape(largo, idvar = c("pais", "iso3c"), timevar = "serie",
+                 direction = "wide")
+names(datos) <- sub("^valor\\.", "", names(datos))
+names(datos)[names(datos) == "IS.AIR.PSGR"]    <- "pasajeros"
+names(datos)[names(datos) == "NY.GDP.PCAP.KD"] <- "pib_pc"
+names(datos)[names(datos) == "SP.POP.TOTL"]    <- "poblacion"
+names(datos)[names(datos) == "ST.INT.ARVL"]    <- "turistas"
+
+agregados <- c("AFE","AFW","ARB","CEB","CSS","EAP","EAR","EAS","ECA","ECS",
+               "EMU","EUU","FCS","HIC","HPC","IBD","IBT","IDA","IDB","IDX",
+               "INX","LAC","LCN","LDC","LIC","LMC","LMY","LTE","MEA","MIC",
+               "MNA","NAC","OED","OSS","PRE","PSS","PST","SAS","SSA","SSF",
+               "SST","TEA","TEC","TLA","TMN","TSA","TSS","UMC","WLD")
+datos <- subset(datos, !(iso3c %in% agregados))
+datos <- datos[, c("pais", "iso3c", "pasajeros", "pib_pc", "poblacion", "turistas")]
+datos <- na.omit(datos)
+datos <- subset(datos, pasajeros > 0 & turistas > 0)
+rownames(datos) <- NULL
+
+datos$ln_pasajeros <- log(datos$pasajeros)
+datos$ln_pib_pc    <- log(datos$pib_pc)
+datos$ln_poblacion <- log(datos$poblacion)
+datos$ln_turistas  <- log(datos$turistas)
+cat("Países en la muestra:", nrow(datos), "\n")
+```
+
+## 2. Modelo base del Parcial 2 (MCO, log-log múltiple)
+
+$$\ln Y_i = \beta_0 + \beta_1 \ln PIBpc_i + \beta_2 \ln Pob_i + \beta_3 \ln Tur_i + u_i$$
+
+```{r}
+formula_base <- ln_pasajeros ~ ln_pib_pc + ln_poblacion + ln_turistas
+m_mco <- lm(formula_base, data = datos)
+summary(m_mco)
+```
+
+## 3. Homocedasticidad vs. heterocedasticidad
+
+$H_0$: $Var(u_i \mid X) = \sigma^2$ (homocedasticidad). Si se rechaza hay heterocedasticidad:
+MCO sigue siendo insesgado, pero sus errores estándar (y por lo tanto las pruebas t y F)
+ya no son confiables.
+
+### 3.1 Gráfica de residuos
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4.5
+par(mfrow = c(1, 2))
+plot(fitted(m_mco), resid(m_mco), pch = 19, col = "steelblue",
+     xlab = "ln(pasajeros) ajustado", ylab = "Residuo", main = "Residuos vs. ajustados")
+abline(h = 0, lwd = 2)
+extremos <- which(resid(m_mco) < -6)
+text(fitted(m_mco)[extremos], resid(m_mco)[extremos], datos$pais[extremos],
+     pos = 4, cex = 0.8)
+plot(fitted(m_mco), resid(m_mco)^2, pch = 19, col = "steelblue",
+     xlab = "ln(pasajeros) ajustado", ylab = "Residuo al cuadrado", main = "Residuos²")
+```
+
+### 3.2 Prueba de Breusch-Pagan
+
+Regresa $\hat u^2$ sobre las variables explicativas.
+
+```{r}
+bp_mco <- bptest(m_mco)
+bp_mco
+```
+
+### 3.3 Prueba de White
+
+Igual que Breusch-Pagan, pero agrega los cuadrados y los productos cruzados de las variables.
+
+```{r}
+formula_white <- ~ ln_pib_pc + ln_poblacion + ln_turistas +
+  I(ln_pib_pc^2) + I(ln_poblacion^2) + I(ln_turistas^2) +
+  ln_pib_pc:ln_poblacion + ln_pib_pc:ln_turistas + ln_poblacion:ln_turistas
+white_mco <- bptest(m_mco, formula_white, data = datos)
+white_mco
+```
+
+## 4. Corrección de la heterocedasticidad
+
+### 4.1 Errores estándar robustos (White, HC1)
+
+No cambian los coeficientes, solo los errores estándar.
+
+```{r}
+vc_hc1 <- vcovHC(m_mco, type = "HC1")
+coeftest(m_mco, vcov = vc_hc1)
+
+# ¿Volar es un lujo?  H0: beta_ingreso <= 1  (una cola, con EE robusto)
+gl <- df.residual(m_mco)
+t_lujo_hc1 <- (coef(m_mco)["ln_pib_pc"] - 1) / sqrt(vc_hc1["ln_pib_pc", "ln_pib_pc"])
+p_lujo_hc1 <- pt(t_lujo_hc1, gl, lower.tail = FALSE)
+c(t = unname(t_lujo_hc1), p_valor = unname(p_lujo_hc1))
+```
+
+### 4.2 Mínimos Cuadrados Generalizados Factibles (MCGF)
+
+1. Se estima la forma de la varianza: $\ln \hat u_i^2 = X_i\delta + v_i$.
+2. Se calcula $\hat h_i = \exp(\widehat{\ln \hat u_i^2})$.
+3. Se estima el modelo por Mínimos Cuadrados Ponderados con pesos $w_i = 1/\hat h_i$.
+
+```{r}
+aux   <- lm(log(resid(m_mco)^2) ~ ln_pib_pc + ln_poblacion + ln_turistas, data = datos)
+datos$h_hat <- exp(fitted(aux))
+m_mcgf <- lm(formula_base, data = datos, weights = 1 / h_hat)
+summary(m_mcgf)
+confint(m_mcgf)
+
+t_lujo_mcgf <- (coef(m_mcgf)["ln_pib_pc"] - 1) / sqrt(vcov(m_mcgf)["ln_pib_pc", "ln_pib_pc"])
+p_lujo_mcgf <- pt(t_lujo_mcgf, df.residual(m_mcgf), lower.tail = FALSE)
+c(t = unname(t_lujo_mcgf), p_valor = unname(p_lujo_mcgf))
+```
+
+### 4.3 ¿MCGF corrigió el problema?
+
+Se repiten Breusch-Pagan y White sobre los residuos ponderados ($\hat u_i / \sqrt{\hat h_i}$).
+
+```{r}
+datos$u_pond <- resid(m_mcgf) / sqrt(datos$h_hat)
+datos$u2_pond <- datos$u_pond^2
+aux_bp    <- lm(u2_pond ~ ln_pib_pc + ln_poblacion + ln_turistas, data = datos)
+aux_white <- lm(update(formula_white, u2_pond ~ .), data = datos)
+
+bp_mcgf    <- nrow(datos) * summary(aux_bp)$r.squared
+white_mcgf <- nrow(datos) * summary(aux_white)$r.squared
+p_bp_mcgf    <- pchisq(bp_mcgf, df = 3, lower.tail = FALSE)
+p_white_mcgf <- pchisq(white_mcgf, df = 9, lower.tail = FALSE)
+
+hetero <- data.frame(
+  prueba      = c("Breusch-Pagan", "White", "Breusch-Pagan", "White"),
+  modelo      = c("MCO", "MCO", "MCGF", "MCGF"),
+  estadistico = c(bp_mco$statistic, white_mco$statistic, bp_mcgf, white_mcgf),
+  gl          = c(3, 9, 3, 9),
+  p_valor     = c(bp_mco$p.value, white_mco$p.value, p_bp_mcgf, p_white_mcgf))
+hetero$decision <- ifelse(hetero$p_valor < 0.05, "Heterocedasticidad", "Homocedasticidad")
+knitr::kable(hetero, digits = 4)
+write.csv(hetero, "resultados/p3_heterocedasticidad.csv", row.names = FALSE)
+```
+
+```{r}
+#| fig-width: 6
+#| fig-height: 4.5
+plot(fitted(m_mcgf), datos$u_pond / sd(datos$u_pond), pch = 19, col = "darkorange",
+     xlab = "ln(pasajeros) ajustado", ylab = "Residuo ponderado estandarizado",
+     main = "MCGF: residuos ponderados")
+abline(h = 0, lwd = 2)
+```
+
+### 4.4 Comparación MCO vs. HC1 vs. MCGF
+
+```{r}
+comp <- data.frame(
+  variable   = names(coef(m_mco)),
+  MCO        = coef(m_mco),
+  EE_MCO     = sqrt(diag(vcov(m_mco))),
+  EE_HC1     = sqrt(diag(vc_hc1)),
+  MCGF       = coef(m_mcgf),
+  EE_MCGF    = sqrt(diag(vcov(m_mcgf))))
+knitr::kable(comp, digits = 4, row.names = FALSE)
+write.csv(comp, "resultados/p3_comparacion_modelos.csv", row.names = FALSE)
+```
+
+## 5. Variable dummy: país de ingreso alto
+
+$D_i = 1$ si el PIB per cápita es mayor o igual a US\$12,535, el umbral de ingreso alto del
+Banco Mundial para 2019 (se usa como aproximación, porque el Banco Mundial lo aplica al INB
+per cápita).
+
+```{r}
+umbral <- 12535
+datos$D_alto <- as.integer(datos$pib_pc >= umbral)
+table(datos$D_alto)
+
+# Dummy de intercepto (con errores robustos)
+m_dummy <- lm(ln_pasajeros ~ ln_pib_pc + ln_poblacion + ln_turistas + D_alto, data = datos)
+coeftest(m_dummy, vcov = vcovHC(m_dummy, type = "HC1"))
+
+# Dummy de intercepto y de pendiente (interacciones)
+m_inter <- lm(ln_pasajeros ~ (ln_pib_pc + ln_poblacion + ln_turistas) * D_alto, data = datos)
+coeftest(m_inter, vcov = vcovHC(m_inter, type = "HC1"))
+```
+
+## 6. Prueba de Chow (ricos vs. no ricos)
+
+$H_0$: los coeficientes son iguales en los dos grupos (no hay cambio estructural).
+
+$$F = \frac{(SCR_R - SCR_1 - SCR_2)/k}{(SCR_1 + SCR_2)/(n - 2k)}$$
+
+```{r}
+m_no_rico <- lm(formula_base, data = subset(datos, D_alto == 0))
+m_rico    <- lm(formula_base, data = subset(datos, D_alto == 1))
+
+scr_r <- sum(resid(m_mco)^2)
+scr_1 <- sum(resid(m_no_rico)^2)
+scr_2 <- sum(resid(m_rico)^2)
+k <- length(coef(m_mco))
+n <- nrow(datos)
+
+F_chow <- ((scr_r - scr_1 - scr_2) / k) / ((scr_1 + scr_2) / (n - 2 * k))
+p_chow <- pf(F_chow, k, n - 2 * k, lower.tail = FALSE)
+c(F = F_chow, gl1 = k, gl2 = n - 2 * k, p_valor = p_chow)
+
+# Comprobación: es la misma F que probar que la dummy y todas sus interacciones valen 0
+anova(m_mco, m_inter)
+
+# Versión robusta a heterocedasticidad (Wald con HC1)
+linearHypothesis(m_inter, c("D_alto = 0", "ln_pib_pc:D_alto = 0",
+                            "ln_poblacion:D_alto = 0", "ln_turistas:D_alto = 0"),
+                 vcov. = vcovHC(m_inter, type = "HC1"), test = "Chisq")
+```
+
+Chow supone la misma varianza en los dos grupos; se revisa con una F de varianzas:
+
+```{r}
+var.test(resid(m_no_rico), resid(m_rico))
+```
+
+```{r}
+elas_grupos <- rbind(
+  "MCO (Parcial 2)"        = c(coef(m_mco)["ln_pib_pc"],     confint(m_mco)["ln_pib_pc", ]),
+  "MCO + EE robustos HC1"  = c(coef(m_mco)["ln_pib_pc"],
+                               coef(m_mco)["ln_pib_pc"] + c(-1, 1) * qt(0.975, gl) *
+                                 sqrt(vc_hc1["ln_pib_pc", "ln_pib_pc"])),
+  "MCGF"                   = c(coef(m_mcgf)["ln_pib_pc"],    confint(m_mcgf)["ln_pib_pc", ]),
+  "Ingreso no alto"        = c(coef(m_no_rico)["ln_pib_pc"], confint(m_no_rico)["ln_pib_pc", ]),
+  "Ingreso alto"           = c(coef(m_rico)["ln_pib_pc"],    confint(m_rico)["ln_pib_pc", ]))
+colnames(elas_grupos) <- c("elasticidad", "lim_inf", "lim_sup")
+knitr::kable(elas_grupos, digits = 3)
+write.csv(round(elas_grupos, 4), "resultados/p3_elasticidad_por_metodo.csv")
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+par(mar = c(5, 12, 2, 2))
+y <- rev(seq_len(nrow(elas_grupos)))
+plot(elas_grupos[, "elasticidad"], y, xlim = c(-0.3, 2), yaxt = "n", pch = 19,
+     col = c(rep("steelblue", 3), rep("darkorange", 2)), cex = 1.6,
+     xlab = "Elasticidad ingreso (IC 95%)", ylab = "")
+segments(elas_grupos[, "lim_inf"], y, elas_grupos[, "lim_sup"], y, lwd = 3,
+         col = c(rep("steelblue", 3), rep("darkorange", 2)))
+axis(2, at = y, labels = rownames(elas_grupos), las = 1)
+abline(v = 1, lty = 2, col = "red", lwd = 2)
+```
+
+## 7. Modelo Logit: probabilidad de alta conectividad aérea
+
+$Y_i = 1$ si los pasajeros por habitante del país están en o por arriba de la mediana mundial.
+
+$$P(Y_i = 1) = \frac{1}{1 + e^{-(\beta_0 + \beta_1 \ln PIBpc_i + \beta_2 \ln Pob_i + \beta_3 \ln Tur_i)}}$$
+
+```{r}
+datos$pas_por_hab <- datos$pasajeros / datos$poblacion
+mediana_pph <- median(datos$pas_por_hab)
+datos$alta_conect <- as.integer(datos$pas_por_hab >= mediana_pph)
+cat("Mediana de pasajeros por habitante:", round(mediana_pph, 3), "\n")
+table(datos$alta_conect)
+
+m_logit <- glm(alta_conect ~ ln_pib_pc + ln_poblacion + ln_turistas,
+               family = binomial(link = "logit"), data = datos)
+summary(m_logit)
+```
+
+### 7.1 Razones de momios y efectos marginales promedio
+
+```{r}
+b_logit <- coef(m_logit)
+xb <- predict(m_logit, type = "link")
+efecto_marginal <- mean(dlogis(xb)) * b_logit[-1]
+
+tabla_logit <- data.frame(
+  variable        = names(b_logit)[-1],
+  beta            = b_logit[-1],
+  p_valor         = summary(m_logit)$coefficients[-1, 4],
+  razon_momios    = exp(b_logit[-1]),
+  efecto_marginal = efecto_marginal)
+knitr::kable(tabla_logit, digits = 4, row.names = FALSE)
+write.csv(tabla_logit, "resultados/p3_logit.csv", row.names = FALSE)
+
+# Un 10 % más de ingreso cambia la probabilidad en (puntos porcentuales):
+100 * efecto_marginal["ln_pib_pc"] * log(1.10)
+```
+
+### 7.2 Bondad de ajuste
+
+```{r}
+m_nulo <- glm(alta_conect ~ 1, family = binomial, data = datos)
+LR <- 2 * (logLik(m_logit) - logLik(m_nulo))
+p_LR <- pchisq(as.numeric(LR), df = 3, lower.tail = FALSE)
+r2_mcfadden <- 1 - as.numeric(logLik(m_logit)) / as.numeric(logLik(m_nulo))
+
+prob <- fitted(m_logit)
+pred <- as.integer(prob >= 0.5)
+matriz <- table(Observado = datos$alta_conect, Predicho = pred)
+matriz
+c(LR = as.numeric(LR), p_valor = p_LR, R2_McFadden = r2_mcfadden,
+  porcentaje_correcto = 100 * mean(pred == datos$alta_conect))
+```
+
+### 7.3 México
+
+```{r}
+mex <- subset(datos, iso3c == "MEX")
+data.frame(pas_por_hab = mex$pas_por_hab, observado = mex$alta_conect,
+           probabilidad = predict(m_logit, newdata = mex, type = "response"))
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+malla <- data.frame(ln_pib_pc = seq(min(datos$ln_pib_pc), max(datos$ln_pib_pc), length.out = 200),
+                    ln_poblacion = mean(datos$ln_poblacion),
+                    ln_turistas  = mean(datos$ln_turistas))
+malla$p <- predict(m_logit, newdata = malla, type = "response")
+plot(datos$pib_pc, jitter(datos$alta_conect, 0.15), log = "x", pch = 19,
+     col = adjustcolor("steelblue", 0.5), xlab = "PIB per cápita (US$ 2015, escala log)",
+     ylab = "P(alta conectividad aérea)")
+lines(exp(malla$ln_pib_pc), malla$p, lwd = 3, col = "navy")
+points(mex$pib_pc, predict(m_logit, newdata = mex, type = "response"),
+       pch = 19, col = "darkorange", cex = 2)
+text(mex$pib_pc, predict(m_logit, newdata = mex, type = "response"), "México", pos = 2)
+abline(h = 0.5, lty = 3)
+```
+
+## 8. Salida completa en texto
+
+```{r}
+salida <- capture.output({
+  cat("Países:", nrow(datos), "\n\n")
+  print(summary(m_mco)); print(bp_mco); print(white_mco)
+  print(coeftest(m_mco, vcov = vc_hc1)); print(summary(m_mcgf)); print(hetero)
+  print(comp)
+  print(coeftest(m_dummy, vcov = vcovHC(m_dummy, type = "HC1")))
+  cat("\nChow: F =", F_chow, " p =", p_chow, "\n"); print(elas_grupos)
+  print(summary(m_logit)); print(tabla_logit); print(matriz)
+  cat("\nLR =", as.numeric(LR), " R2 McFadden =", r2_mcfadden, "\n")
+})
+writeLines(salida, "resultados/p3_salida_completa.txt")
+cat("Listo: resultados/p3_salida_completa.txt\n")
+```
